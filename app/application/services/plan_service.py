@@ -60289,6 +60289,64 @@ class PlanService:
                 out = proposed
             return out
 
+        def _fix_access_gaps(items: List[Any]) -> List[Any]:
+            """Add the short walk missing after a car ride or between two visits."""
+            out = list(items)
+            for _ in range(4):
+                changed = False
+                for i, it in enumerate(out):
+                    if not _is_timeline_attraction(it):
+                        continue
+                    there = _coords(it)
+                    if there is None or i == 0:
+                        continue
+
+                    prev = out[i - 1]
+                    origin = None
+                    origin_label = ""
+                    ready = None
+
+                    if _is_car(prev):
+                        origin_label = str(
+                            getattr(prev, "to_location", "") or ""
+                        )
+                        lot = _lot_of(origin_label)
+                        if lot is not None:
+                            origin_label, origin = lot
+                            ready = _clk(prev, "end_time")
+                    elif _is_timeline_attraction(prev):
+                        origin = _coords(prev)
+                        origin_label = _label(prev)
+                        ready = _clk(prev, "end_time")
+                    else:
+                        continue
+
+                    if origin is None or ready is None:
+                        continue
+                    distance = _km(origin, there, "walk")
+                    if not (0.05 < distance <= hop_cap):
+                        continue
+                    minutes = walk_minutes(max(distance, 0.06), ctx)
+                    walk = _hop(
+                        ready, minutes, max(distance, 0.06),
+                        origin_label, _label(it), TransitMode.WALK,
+                    )
+                    proposed = _push(
+                        list(out[:i]) + [walk] + list(out[i:]),
+                        i + 1,
+                    )
+                    if not _keeps(out, proposed):
+                        continue
+                    print(
+                        f"[FIX #400] walk {origin_label} → {_label(it)}"
+                    )
+                    out = proposed
+                    changed = True
+                    break
+                if not changed:
+                    break
+            return out
+
         def _fix_glued_stops(items: List[Any]) -> List[Any]:
             """Two places with nothing between them get the walk or the drive."""
             out = list(items)
@@ -60816,6 +60874,7 @@ class PlanService:
             items = _try(items, _fix_teleports)
             items = _try(items, _fix_long_look)
             items = _try(items, _fix_narodowe_close)
+            items = _try(items, _fix_access_gaps)
             if items != original:
                 if _score(items) > _score(original):
                     print(

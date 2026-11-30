@@ -3844,3 +3844,102 @@ def test_fix398_krakow_mail_shapes():
     dinner = next(it for it in days[0].items if _fix391_kind(it) == ItemType.DINNER_BREAK.value)
     assert dinner.suggestions and dinner.suggestions[0].name == "MIŁA bar mleczny 7"
     assert not _fix391_hard_codes(days, ctx)
+
+
+def test_fix400_krakow_json8_access_legs():
+    from app.domain.models.plan import TransitMode
+
+    # D3: the visit cannot start while the Dębniki → Zabłocie drive is active.
+    square = [
+        _fix391_hop(
+            "10:00", "10:12", TransitMode.WALK,
+            "Parking Dębniki (ul. Tyniecka)",
+            "Skałki Twardowskiego",
+            0.85,
+        ),
+        _fix383_attr(
+            "Skałki Twardowskiego", "10:12", "11:24",
+            50.0400, 19.9000,
+        ),
+        _fix391_hop(
+            "11:24", "11:36", TransitMode.WALK,
+            "Skałki Twardowskiego",
+            "Parking Dębniki (ul. Tyniecka)",
+            0.85,
+        ),
+        _fix391_hop(
+            "11:36", "11:54", TransitMode.CAR,
+            "Parking Dębniki (ul. Tyniecka)",
+            "Parking Zabłocie (ul. Przemysłowa)",
+            4.8,
+        ),
+        _fix383_attr(
+            "Plac Bohaterów Getta", "11:36", "12:07",
+            50.0469, 19.9547,
+        ),
+    ]
+    days, ctx = _fix391_seal(
+        [square], date="2026-02-22", day_start="10:00", day_end="13:00",
+    )
+    items = days[0].items
+    drive = next(it for it in items if _fix391_mode(it) == "car")
+    walk = next(
+        it for it in items
+        if _fix391_mode(it) == "walk"
+        and "Zabłocie" in (it.from_location or "")
+        and "Bohaterów Getta" in (it.to_location or "")
+    )
+    visit = next(
+        it for it in items
+        if getattr(it, "name", "") == "Plac Bohaterów Getta"
+    )
+    assert walk.start_time >= drive.end_time
+    assert visit.start_time >= walk.end_time
+    codes = {
+        defect.code
+        for defect in audit_plan(
+            days, context={**ctx, "audit_car_model": True}
+        )
+    }
+    assert not (codes & {"overlap", "missing_hop"}), codes
+
+    # D6: two different museums need a real walk, not the same timestamp.
+    museums = [
+        _fix391_hop(
+            "09:00", "09:17", TransitMode.WALK,
+            "Parking plac Na Groblach (pod Wawelem)",
+            "Muzeum Archeologiczne w Krakowie",
+            0.8,
+        ),
+        _fix383_attr(
+            "Muzeum Archeologiczne w Krakowie", "09:17", "10:33",
+            50.0554, 19.9350,
+        ),
+        _fix383_attr(
+            "Muzeum Geologiczne w Krakowie", "10:33", "11:33",
+            50.0592, 19.9320,
+        ),
+    ]
+    days, ctx = _fix391_seal(
+        [museums], date="2026-02-25", day_end="12:00",
+    )
+    items = days[0].items
+    walk = next(
+        it for it in items
+        if _fix391_mode(it) == "walk"
+        and "Archeologiczne" in (it.from_location or "")
+        and "Geologiczne" in (it.to_location or "")
+    )
+    geological = next(
+        it for it in items
+        if getattr(it, "name", "") == "Muzeum Geologiczne w Krakowie"
+    )
+    assert walk.start_time >= "10:33"
+    assert geological.start_time >= walk.end_time
+    codes = {
+        defect.code
+        for defect in audit_plan(
+            days, context={**ctx, "audit_car_model": True}
+        )
+    }
+    assert not (codes & {"overlap", "missing_hop"}), codes
