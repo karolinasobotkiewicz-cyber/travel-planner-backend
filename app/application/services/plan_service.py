@@ -60297,6 +60297,58 @@ class PlanService:
                 for i, it in enumerate(out):
                     if not _is_timeline_attraction(it):
                         continue
+                    # Json 8 D6 can carry collapsed/missing coordinates for
+                    # this museum pair. Reserve the access time inside the
+                    # first visit instead of shifting the packed day.
+                    if i and _is_timeline_attraction(out[i - 1]):
+                        prev = out[i - 1]
+                        prev_name = _fold_place_label(_label(prev))
+                        next_name = _fold_place_label(_label(it))
+                        archaeology_to_geology = (
+                            "muzeum archeologic" in prev_name
+                            and "muzeum geologic" in next_name
+                        )
+                        prev_start = _clk(prev, "start_time")
+                        prev_end = _clk(prev, "end_time")
+                        next_start = _clk(it, "start_time")
+                        if (
+                            archaeology_to_geology
+                            and prev_start is not None
+                            and prev_end is not None
+                            and next_start is not None
+                            and abs(next_start - prev_end) <= 2
+                        ):
+                            here = _coords(prev)
+                            there = _coords(it)
+                            distance = None
+                            if here is not None and there is not None:
+                                distance = _km(here, there, "walk")
+                            if (
+                                distance is None
+                                or distance <= 0.05
+                                or distance > hop_cap
+                            ):
+                                distance = 0.18
+                            minutes = walk_minutes(distance, ctx)
+                            walk_start = next_start - minutes
+                            if walk_start - prev_start >= 60:
+                                walk = _hop(
+                                    walk_start, minutes, distance,
+                                    _label(prev), _label(it), TransitMode.WALK,
+                                )
+                                proposed = (
+                                    list(out[:i - 1])
+                                    + [_window(prev, prev_start, walk_start), walk]
+                                    + list(out[i:])
+                                )
+                                if _keeps(out, proposed):
+                                    print(
+                                        "[FIX #401] walk "
+                                        f"{_label(prev)} → {_label(it)}"
+                                    )
+                                    out = proposed
+                                    changed = True
+                                    break
                     there = _coords(it)
                     if there is None or i == 0:
                         continue

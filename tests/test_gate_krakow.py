@@ -3917,7 +3917,8 @@ def test_fix400_krakow_json8_access_legs():
         ),
         _fix383_attr(
             "Muzeum Geologiczne w Krakowie", "10:33", "11:33",
-            50.0592, 19.9320,
+            # Production can return the same pin for both museum records.
+            50.0554, 19.9350,
         ),
     ]
     days, ctx = _fix391_seal(
@@ -3934,8 +3935,13 @@ def test_fix400_krakow_json8_access_legs():
         it for it in items
         if getattr(it, "name", "") == "Muzeum Geologiczne w Krakowie"
     )
-    assert walk.start_time >= "10:33"
-    assert geological.start_time >= walk.end_time
+    archaeological = next(
+        it for it in items
+        if getattr(it, "name", "") == "Muzeum Archeologiczne w Krakowie"
+    )
+    assert archaeological.end_time <= walk.start_time
+    assert walk.end_time == geological.start_time == "10:33"
+    assert _span_minutes(archaeological) >= 60
     codes = {
         defect.code
         for defect in audit_plan(
