@@ -17,7 +17,8 @@ from app.infrastructure.repositories.poi_repository import POIRepository
 from app.domain.planner.time_utils import time_to_minutes
 from tests.mail_gate_checks import OPEN_MAIL_WATCH as WATCH, GAP_MIN, collect_day_mail_hits
 from tests.mail_route_checks import (
-    collect_route_defects, collect_shape_defects, collect_trip_defects,
+    collect_mail_wave_hits, collect_route_defects, collect_shape_defects,
+    collect_trip_defects,
 )
 
 _HERE = Path(__file__).resolve().parent
@@ -276,6 +277,9 @@ def test_katowice_client_mail_defects_are_gone():
                 num=num, day=day, payload=payload, city="Katowice",
             ))
             hits.extend(collect_shape_defects(
+                num=num, day=day, payload=payload, city="Katowice",
+            ))
+            hits.extend(collect_mail_wave_hits(
                 num=num, day=day, payload=payload, city="Katowice",
             ))
         if num == 3 and "active_sport" in prefs and not sport_hit:

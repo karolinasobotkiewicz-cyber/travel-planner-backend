@@ -17,7 +17,8 @@ from app.domain.validators.client_invariants import audit_plan, _tv
 from app.infrastructure.repositories.poi_repository import POIRepository
 from tests.mail_gate_checks import GAP_MIN, OPEN_MAIL_WATCH, collect_day_mail_hits
 from tests.mail_route_checks import (
-    collect_route_defects, collect_shape_defects, collect_trip_defects,
+    collect_mail_wave_hits, collect_route_defects, collect_shape_defects,
+    collect_trip_defects,
 )
 
 _HERE = Path(__file__).resolve().parent
@@ -82,6 +83,9 @@ def test_warsaw_client_mail_defects_are_gone():
                 num=num, day=day, payload=payload, city="Warszawa",
             ))
             hits.extend(collect_shape_defects(
+                num=num, day=day, payload=payload, city="Warszawa",
+            ))
+            hits.extend(collect_mail_wave_hits(
                 num=num, day=day, payload=payload, city="Warszawa",
             ))
             walk_km = free_min = 0.0

@@ -27,7 +27,7 @@ MEAL_WAIT_MIN = 40
 PREF_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "underground": (
         "guido", "luiza", "sztoln", "podziem", "kopaln", "carboneum",
-        "jaskin", "schron", "bunkr", "adit", "powstania",
+        "jaskin", "bunkr", "adit", "powstania",
     ),
     "active_sport": (
         "gokart", "wspin", "linow", "cybermagi", "bowling", "skate",
@@ -523,4 +523,125 @@ def collect_shape_defects(
     if free_min > 90:
         hits.append(f"{tag} [free_total] {free_min} min")
 
+    return hits
+
+
+def collect_mail_wave_hits(
+    *,
+    num: int,
+    day: Any,
+    payload: Dict[str, Any],
+    city: str,
+) -> List[str]:
+    """Shapes from the twelve-city mail that the older gates did not name."""
+    hits: List[str] = []
+    items = list(day.items or [])
+    tag = f"J{num} D{day.day}"
+    group = str(((payload.get("group") or {}).get("type")) or "").lower()
+    kids = "kid" in group or "family" in group or bool(
+        (payload.get("group") or {}).get("children_age")
+    )
+    window = payload.get("daily_time_window") or {}
+    try:
+        win_start = time_to_minutes(window.get("start") or "09:00")
+        win_end = time_to_minutes(window.get("end") or "20:00")
+    except Exception:
+        win_start, win_end = 9 * 60, 20 * 60
+    lunch_en = dinner_st = None
+    n_attr = 0
+    seen_coord: List[Tuple[str, float, float]] = []
+    for idx, it in enumerate(items):
+        tv = _tv(it)
+        if tv == ItemType.ATTRACTION.value:
+            n_attr += 1
+            nm = (getattr(it, "name", "") or "").strip()
+            folded = _fold_place_label(nm)
+            if not kids and any(k in folded for k in _KIDS_MARKERS):
+                hits.append(f"{tag} [audience_mismatch] {nm}")
+            if "spodek" in folded:
+                st, en = _clock(it, "start_time"), _clock(it, "end_time")
+                if st is not None and en is not None and en - st > 45:
+                    hits.append(f"{tag} [overlong_spodek] {en - st} min")
+            lat, lng = getattr(it, "lat", None), getattr(it, "lng", None)
+            try:
+                if lat not in (None, 0, 0.0) and lng not in (None, 0, 0.0):
+                    plat, plng = float(lat), float(lng)
+                    for prev_nm, a, b in seen_coord:
+                        from app.infrastructure.routing.haversine import haversine_km
+                        if haversine_km(plat, plng, a, b) < 0.03 and prev_nm != folded:
+                            hits.append(
+                                f"{tag} [duplicate_pin] {prev_nm} ~ {folded}"
+                            )
+                            break
+                    seen_coord.append((folded, plat, plng))
+            except (TypeError, ValueError):
+                pass
+        elif tv == ItemType.LUNCH_BREAK.value:
+            lunch_en = _clock(it, "end_time")
+            st = _clock(it, "start_time")
+            if st is not None and st >= 15 * 60 + 30:
+                hits.append(f"{tag} [late_lunch] {getattr(it, 'start_time', '')}")
+        elif tv == ItemType.DINNER_BREAK.value:
+            dinner_st = _clock(it, "start_time")
+            if dinner_st is not None and dinner_st >= 21 * 60:
+                hits.append(f"{tag} [late_dinner] {getattr(it, 'start_time', '')}")
+        elif tv == ItemType.FREE_TIME.value:
+            label = (getattr(it, "label", "") or "").lower()
+            st = _clock(it, "start_time")
+            if "kolacji" in label and (dinner_st is None or (st is not None and dinner_st is not None and st < dinner_st) or dinner_st is None):
+                if "kolacji" in label and (dinner_st is None or (st is not None and st < (dinner_st or 24 * 60))):
+                    if dinner_st is None or (st is not None and st < dinner_st):
+                        hits.append(f"{tag} [ft_before_dinner] {getattr(it, 'start_time', '')}")
+        elif tv == ItemType.TRANSIT.value:
+            mode = _mode(it)
+            frm = (getattr(it, "from_location", "") or "").strip()
+            to = (getattr(it, "to_location", "") or "").strip()
+            try:
+                km = float(getattr(it, "distance_km", 0) or 0)
+            except (TypeError, ValueError):
+                km = 0.0
+            mins = int(getattr(it, "duration_min", 0) or 0)
+            first_hop = not any(
+                _tv(items[j]) == ItemType.TRANSIT.value for j in range(idx)
+            )
+            if "walk" in mode and km >= 0.8 and mins > 0 and (km / mins) * 60 > 8:
+                hits.append(f"{tag} [fast_walk] {km:.2f} km / {mins} min {frm} → {to}")
+            if "walk" in mode and km >= 8:
+                hits.append(f"{tag} [long_walk] {km:.1f} km {frm} → {to}")
+            if mins <= 0 and km >= 0.3:
+                hits.append(f"{tag} [zero_hop] {frm} → {to}")
+            if "car" in mode and km >= 25 and mins >= 20 and not first_hop:
+                nxt = next((
+                    items[j] for j in range(idx + 1, len(items))
+                    if _tv(items[j]) == ItemType.ATTRACTION.value
+                ), None)
+                dur = 0
+                if nxt is not None:
+                    st, en = _clock(nxt, "start_time"), _clock(nxt, "end_time")
+                    dur = (en - st) if st is not None and en is not None else 0
+                if nxt is not None and dur < mins:
+                    hits.append(f"{tag} [far_short] {km:.1f} km / {mins} min → {getattr(nxt, 'name', to)}")
+            bare = _place_names_match(to, city) or _place_names_match(frm, city)
+            if bare and not first_hop and km >= 0.4 and (
+                _fold_place_label(to) in (_fold_place_label(city),) or
+                _fold_place_label(frm) in (_fold_place_label(city),)
+            ):
+                hits.append(f"{tag} [generic_hub] {frm} → {to}")
+    if win_end >= 18 * 60 and n_attr >= 1 and dinner_st is None:
+        hits.append(f"{tag} [no_dinner]")
+    if win_end - win_start >= 5 * 60 and n_attr >= 1 and lunch_en is None and not any(
+        _tv(it) == ItemType.LUNCH_BREAK.value for it in items
+    ):
+        hits.append(f"{tag} [no_lunch]")
+    if lunch_en is not None and dinner_st is not None and dinner_st - lunch_en > 6 * 60:
+        between = False
+        for it in items:
+            if _tv(it) != ItemType.ATTRACTION.value:
+                continue
+            st = _clock(it, "start_time")
+            if st is not None and lunch_en <= st < dinner_st:
+                between = True
+                break
+        if not between:
+            hits.append(f"{tag} [meal_span] {dinner_st - lunch_en} min")
     return hits

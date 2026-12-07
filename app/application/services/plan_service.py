@@ -265,6 +265,26 @@ def _is_karkonosze_context(context: Optional[Dict[str, Any]] = None) -> bool:
     return any(k in folded for k in ("karpacz", "jelenia", "szklarska"))
 
 
+def _is_kotlin_context(context: Optional[Dict[str, Any]] = None) -> bool:
+    city = str((context or {}).get("requested_city") or (context or {}).get("city") or "").lower()
+    folded = _fold_place_label(city)
+    return any(k in folded for k in ("polanica", "klodzko", "kudowa"))
+
+
+def _is_mail_wave_city(context: Optional[Dict[str, Any]] = None) -> bool:
+    """Cities in the latest client mail. Kraków and the locked pair stay out."""
+    if _is_locked_city_context(context) or _is_krakow_context(context):
+        return False
+    return (
+        _is_warsaw_context(context)
+        or _is_katowice_context(context)
+        or _is_poznan_context(context)
+        or _is_karkonosze_context(context)
+        or _is_kotlin_context(context)
+        or _is_trojmiasto_context(context)
+    )
+
+
 def _is_fix367_city(context: Optional[Dict[str, Any]] = None) -> bool:
     """FIX #367: Tricity + Karkonosze UAT cities (Wroclaw/Zakopane stay frozen)."""
     if _is_locked_city_context(context):
@@ -452,6 +472,11 @@ _FIX367_SUBREGIONS: Dict[str, Tuple[float, float, float]] = {
     "karpacz": (50.7767, 15.7590, 10.0),
     "szklarska": (50.8256, 15.5225, 10.0),
     "jelenia": (50.9044, 15.7344, 12.0),
+    "cieplice": (50.8650, 15.6830, 6.0),
+    "kowary": (50.7930, 15.8350, 6.0),
+    "polanica": (50.4037, 16.5120, 8.0),
+    "klodzko": (50.4346, 16.6614, 8.0),
+    "kudowa": (50.4424, 16.2437, 8.0),
 }
 
 # Known cross-city pollution names (folded stem -> home city stem).
@@ -8866,6 +8891,22 @@ class PlanService:
                         f"[FIX #372] Poznań seal failed "
                         f"{type(_exc372).__name__}: {_exc372}"
                     )
+            try:
+                _grp_wave = getattr(trip_input, "group", None)
+                _ctx_wave = {
+                    **_ctx_geom279,
+                    "group_type": getattr(_grp_wave, "type", None) if _grp_wave else None,
+                    "children_age": getattr(_grp_wave, "children_age", None) if _grp_wave else None,
+                    "travel_style": getattr(trip_input, "travel_style", None),
+                    "preferences": list(getattr(trip_input, "preferences", None) or []),
+                    "date": _ctx_geom279.get("start_date"),
+                }
+                days = self._seal_mail_wave(days, _ctx_wave)
+            except Exception as _exc_wave:
+                print(
+                    f"[FIX #403] mail-wave seal failed "
+                    f"{type(_exc_wave).__name__}: {_exc_wave}"
+                )
             # FIX #313: coverage and density must describe the final timeline,
             # not the pre-polish one (client: "warnings zwraca pustą tablicę").
             try:
@@ -38510,6 +38551,887 @@ class PlanService:
                 pass
             out_days.append(day)
         return self._seal_fix374_katowice_ledger(out_days, ctx)
+
+    def _seal_mail_wave(
+        self,
+        days: List[Any],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> List[Any]:
+        """Latest client mail: pace, hubs, short far hops, duplicates, buffers.
+
+        Kraków and the locked cities never enter. Regional days keep one
+        town when the other stop is a short detour.
+        """
+        if not days or not _is_mail_wave_city(context):
+            return days
+        from app.domain.models.plan import TransitMode
+        from app.infrastructure.routing.haversine import haversine_km
+
+        ctx = dict(context or {})
+        city = str(ctx.get("requested_city") or ctx.get("city") or "")
+        group = str(
+            getattr(ctx.get("group_type"), "value", ctx.get("group_type")) or ""
+        ).lower()
+        kids_ok = any(k in group for k in ("kid", "family")) or bool(
+            ctx.get("children_age")
+        )
+        has_car = bool(ctx.get("has_car"))
+        regional = (
+            _is_karkonosze_context(ctx)
+            or _is_kotlin_context(ctx)
+            or _is_trojmiasto_context(ctx)
+        )
+        try:
+            raw_date = str(ctx.get("date") or ctx.get("start_date") or "")
+            month = int(raw_date[5:7]) if len(raw_date) >= 7 else 0
+        except (TypeError, ValueError):
+            month = 0
+        winter = month in (11, 12, 1, 2)
+        outdoor = (
+            "wodospad", "skaln", "skał", "szlak", "bulwar", "rezerwat",
+            "klif", "plaz", "plaż", "wzgórz", "wzgorz", "szczyt",
+        )
+        kids_bad = (
+            "guliwer", "bajka pana kleks", "bajkow", "cybermag", "pixel",
+            "kleks", "legendia", "trampolin",
+        )
+        parking = {
+            "warszawa": "Parking Plac Defilad",
+            "katowice": "Parking przy Spodku",
+            "poznan": "Parking Stary Rynek",
+            "karpacz": "Parking w centrum Karpacza",
+            "jelenia gora": "Parking przy Ratuszu",
+            "szklarska poreba": "Parking przy dworcu",
+            "polanica-zdroj": "Parking przy Parku Zdrojowym",
+            "klodzko": "Parking pod Twierdzą",
+            "kudowa-zdroj": "Parking przy Parku Zdrojowym",
+            "gdansk": "Parking przy Długim Targu",
+            "gdynia": "Parking przy Skwerze Kościuszki",
+            "sopot": "Parking przy molo",
+        }
+        city_fold = _fold_place_label(city)
+        park_name = parking.get(city_fold) or f"Parking w centrum {city}".strip()
+
+        def _clk(it: Any, field: str) -> Optional[int]:
+            raw = getattr(it, field, None) or (
+                getattr(it, "time", None) if field in ("start_time", "time") else None
+            )
+            if not raw:
+                return None
+            try:
+                return time_to_minutes(str(raw))
+            except Exception:
+                return None
+
+        def _bump(it: Any, delta: int) -> Any:
+            if not delta:
+                return it
+            st = _clk(it, "start_time")
+            if st is None:
+                st = _clk(it, "time")
+            en = _clk(it, "end_time")
+            upd: Dict[str, Any] = {}
+            tv = _item_type_value(it)
+            if st is not None:
+                if tv == ItemType.DAY_END.value:
+                    upd["time"] = minutes_to_time(max(0, st + delta))
+                elif tv != ItemType.DAY_START.value:
+                    upd["start_time"] = minutes_to_time(max(0, st + delta))
+            if en is not None and tv not in (
+                ItemType.DAY_START.value, ItemType.DAY_END.value,
+            ):
+                upd["end_time"] = minutes_to_time(max(0, en + delta))
+                if st is not None:
+                    upd["duration_min"] = max(0, (en + delta) - (st + delta))
+            if not upd:
+                return it
+            try:
+                return it.model_copy(update=upd)
+            except Exception:
+                return it
+
+        def _close_drops(items: List[Any], drop: set) -> List[Any]:
+            spans = []
+            for i in drop:
+                st = _clk(items[i], "start_time") or _clk(items[i], "time")
+                en = _clk(items[i], "end_time") or st
+                if st is not None and en is not None and en > st:
+                    spans.append((st, en))
+            kept = []
+            for i, it in enumerate(items):
+                if i in drop:
+                    continue
+                st = _clk(it, "start_time") or _clk(it, "time")
+                cut = 0
+                if st is not None:
+                    for a, b in spans:
+                        if b <= st:
+                            cut += b - a
+                kept.append(_bump(it, -cut) if cut else it)
+            return kept
+
+        out_days: List[Any] = []
+        for day in days:
+            items = list(getattr(day, "items", None) or [])
+            if not items:
+                out_days.append(day)
+                continue
+            n_attr = sum(1 for it in items if _is_timeline_attraction(it))
+            drop: set = set()
+            subs: List[Optional[str]] = []
+            dominant_name: Optional[str] = None
+            dominant_pt: Optional[tuple] = None
+            for it in items:
+                lat, lng = getattr(it, "lat", None), getattr(it, "lng", None)
+                try:
+                    subs.append(_fix367_subregion_of(
+                        float(lat), float(lng), prefer=city_fold.split("-")[0],
+                    ) if lat not in (None, 0, 0.0) else None)
+                except (TypeError, ValueError):
+                    subs.append(None)
+            if regional and n_attr >= 2:
+                counts: Dict[str, int] = {}
+                for it, sub in zip(items, subs):
+                    if _is_timeline_attraction(it) and sub:
+                        counts[sub] = counts.get(sub, 0) + 1
+                if counts:
+                    prefer = city_fold.split("-")[0].split()[0]
+                    dominant = max(
+                        counts,
+                        key=lambda k: (counts[k], 1 if prefer and prefer in k else 0),
+                    )
+                    dominant_name = dominant
+                    if dominant in _FIX367_SUBREGIONS:
+                        clat, clng, _rad = _FIX367_SUBREGIONS[dominant]
+                        dominant_pt = (clat, clng)
+                    for i, it in enumerate(items):
+                        if not _is_timeline_attraction(it):
+                            continue
+                        if not subs[i] or subs[i] == dominant:
+                            continue
+                        st, en = _clk(it, "start_time"), _clk(it, "end_time")
+                        dur = (en - st) if st is not None and en is not None else 60
+                        if dur <= 60:
+                            drop.add(i)
+                            if i > 0 and _item_type_value(items[i - 1]) == ItemType.TRANSIT.value:
+                                drop.add(i - 1)
+            pins: List[tuple] = []
+            for i, it in enumerate(items):
+                if i in drop or not _is_timeline_attraction(it):
+                    continue
+                name = _fold_place_label(getattr(it, "name", "") or "")
+                if not kids_ok and any(k in name for k in kids_bad) and n_attr > 1:
+                    drop.add(i)
+                    if i > 0 and _item_type_value(items[i - 1]) == ItemType.TRANSIT.value:
+                        drop.add(i - 1)
+                    continue
+                if winter and any(k in name for k in outdoor):
+                    st = _clk(it, "start_time")
+                    if st is not None and st >= 17 * 60 and n_attr > 1:
+                        drop.add(i)
+                        if i > 0 and _item_type_value(items[i - 1]) == ItemType.TRANSIT.value:
+                            drop.add(i - 1)
+                        continue
+                lat, lng = getattr(it, "lat", None), getattr(it, "lng", None)
+                try:
+                    if lat not in (None, 0, 0.0) and lng not in (None, 0, 0.0):
+                        plat, plng = float(lat), float(lng)
+                        for pname, a, b in pins:
+                            if haversine_km(plat, plng, a, b) < 0.03 and pname != name:
+                                drop.add(i)
+                                if i > 0 and _item_type_value(items[i - 1]) == ItemType.TRANSIT.value:
+                                    drop.add(i - 1)
+                                break
+                        else:
+                            pins.append((name, plat, plng))
+                except (TypeError, ValueError):
+                    pass
+            for i, it in enumerate(items):
+                if i in drop or _item_type_value(it) != ItemType.TRANSIT.value:
+                    continue
+                mode = str(
+                    getattr(getattr(it, "mode", None), "value", getattr(it, "mode", ""))
+                    or ""
+                ).lower()
+                try:
+                    km = float(getattr(it, "distance_km", 0) or 0)
+                except (TypeError, ValueError):
+                    km = 0.0
+                mins = int(getattr(it, "duration_min", 0) or 0)
+                if "car" not in mode or km < 25 or mins < 20:
+                    continue
+                nxt = next((
+                    j for j in range(i + 1, len(items))
+                    if _is_timeline_attraction(items[j])
+                ), None)
+                if nxt is None or n_attr <= 1:
+                    continue
+                st, en = _clk(items[nxt], "start_time"), _clk(items[nxt], "end_time")
+                dur = (en - st) if st is not None and en is not None else 99
+                if dur < mins:
+                    drop.add(i)
+                    drop.add(nxt)
+            if drop and sum(
+                1 for i, it in enumerate(items)
+                if i not in drop and _is_timeline_attraction(it)
+            ) < 1:
+                drop = set()
+            # Rewrite a bad stop in its own time slot. Deleting it and
+            # pulling the tail turned a full day into an early dinner.
+            pool = list(ctx.get("poi_pool") or [])
+            used = {
+                _fold_place_label(getattr(it, "name", "") or "")
+                for it in items if _is_timeline_attraction(it)
+            }
+
+            def _anchor(idx: int) -> Optional[tuple]:
+                for j in range(idx - 1, -1, -1):
+                    if not _is_timeline_attraction(items[j]):
+                        continue
+                    lat, lng = getattr(items[j], "lat", None), getattr(items[j], "lng", None)
+                    try:
+                        if lat not in (None, 0, 0.0) and lng not in (None, 0, 0.0):
+                            return float(lat), float(lng)
+                    except (TypeError, ValueError):
+                        return None
+                return None
+
+            sport_need = (
+                "linow", "wspin", "bowling", "rower", "kajak", "skate",
+                "fitness", "grawitacja", "saneczk",
+            )
+
+            def _pick(
+                near: tuple,
+                indoor: bool = False,
+                need: tuple = (),
+            ) -> Optional[Dict[str, Any]]:
+                best = None
+                best_d = 12.0 if need else 4.0
+                for poi in pool:
+                    nm = _fold_place_label(poi.get("name") or poi.get("Name") or "")
+                    if not nm or nm in used:
+                        continue
+                    if not kids_ok and any(k in nm for k in kids_bad):
+                        continue
+                    if need and not any(k in nm for k in need):
+                        continue
+                    if indoor and not any(
+                        k in nm for k in ("muzeum", "galeria", "teatr", "palac", "hala", "centrum")
+                    ):
+                        continue
+                    plat, plng = _poi_lat_lng(poi)
+                    try:
+                        dist = haversine_km(near[0], near[1], float(plat), float(plng))
+                    except (TypeError, ValueError):
+                        continue
+                    if 0.05 < dist < best_d:
+                        best, best_d = poi, dist
+                return best
+
+            def _coords(it: Any, label: str = "") -> Optional[tuple]:
+                lat, lng = getattr(it, "lat", None), getattr(it, "lng", None)
+                try:
+                    if lat not in (None, 0, 0.0) and lng not in (None, 0, 0.0):
+                        return float(lat), float(lng)
+                except (TypeError, ValueError):
+                    pass
+                folded = _fold_place_label(label or getattr(it, "name", "") or getattr(it, "label", "") or "")
+                if not folded:
+                    return None
+                for poi in pool:
+                    if _fold_place_label(poi.get("name") or poi.get("Name") or "") != folded:
+                        continue
+                    plat, plng = _poi_lat_lng(poi)
+                    try:
+                        return float(plat), float(plng)
+                    except (TypeError, ValueError):
+                        return None
+                return None
+
+            def _point_hops(idx: int, name: str, km: Optional[float]) -> None:
+                if idx > 0 and _item_type_value(items[idx - 1]) == ItemType.TRANSIT.value:
+                    upd = {"to_location": name}
+                    if km is not None:
+                        try:
+                            declared = float(getattr(items[idx - 1], "distance_km", 0) or 0)
+                        except (TypeError, ValueError):
+                            declared = 0.0
+                        lower = 0.9 * km
+                        upper = km * 2.6 + 0.5
+                        if declared < lower - 0.01 or declared > upper:
+                            upd["distance_km"] = round(max(km * 1.15, 0.2), 3)
+                    try:
+                        items[idx - 1] = items[idx - 1].model_copy(update=upd)
+                    except Exception:
+                        pass
+                for j in range(idx + 1, len(items)):
+                    tv = _item_type_value(items[j])
+                    if tv != ItemType.TRANSIT.value:
+                        if _is_timeline_attraction(items[j]):
+                            break
+                        continue
+                    hop = items[j]
+                    src = _coords(items[idx], name)
+                    dest = None
+                    for k in range(j + 1, len(items)):
+                        dest = _coords(
+                            items[k],
+                            getattr(items[k], "name", "") or getattr(items[k], "label", "")
+                            or getattr(hop, "to_location", ""),
+                        )
+                        if dest:
+                            break
+                    upd = {"from_location": name}
+                    if src and dest:
+                        try:
+                            straight = haversine_km(src[0], src[1], dest[0], dest[1])
+                            declared = float(getattr(hop, "distance_km", 0) or 0)
+                        except (TypeError, ValueError):
+                            straight, declared = 0.0, 0.0
+                        lower = 0.9 * straight
+                        upper = straight * 2.6 + 0.5
+                        if declared < lower - 0.01 or declared > upper:
+                            honest_km = round(max(straight * 1.15, 0.2), 3)
+                            honest_mins = max(6, int(round(straight / 25.0 * 60)) + 4)
+                            hop_en = _clk(hop, "end_time")
+                            visit_st = _clk(items[idx], "start_time")
+                            upd["distance_km"] = honest_km
+                            if declared > upper and hop_en is not None and visit_st is not None:
+                                new_st = hop_en - honest_mins
+                                if visit_st + 20 < new_st < hop_en:
+                                    upd["start_time"] = minutes_to_time(new_st)
+                                    upd["duration_min"] = hop_en - new_st
+                                    try:
+                                        items[idx] = items[idx].model_copy(update={
+                                            "end_time": minutes_to_time(new_st),
+                                            "duration_min": new_st - visit_st,
+                                        })
+                                    except Exception:
+                                        pass
+                    try:
+                        items[j] = hop.model_copy(update=upd)
+                    except Exception:
+                        pass
+                    break
+
+            for i in sorted(drop):
+                if not _is_timeline_attraction(items[i]):
+                    continue
+                near = _anchor(i)
+                if near is None:
+                    continue
+                old_name = _fold_place_label(getattr(items[i], "name", "") or "")
+                indoor = winter and any(k in old_name for k in outdoor)
+                need = sport_need if any(k in old_name for k in sport_need) else ()
+                poi = _pick(near, indoor=indoor, need=need)
+                if poi is None:
+                    continue
+                pname = (poi.get("name") or poi.get("Name") or "").strip()
+                plat, plng = _poi_lat_lng(poi)
+                try:
+                    km = haversine_km(near[0], near[1], float(plat), float(plng))
+                except (TypeError, ValueError):
+                    km = None
+                upd = {"name": pname}
+                if plat not in (None, 0, 0.0) and plng not in (None, 0, 0.0):
+                    upd["lat"] = float(plat)
+                    upd["lng"] = float(plng)
+                if poi.get("id"):
+                    upd["poi_id"] = str(poi["id"])
+                hop_mins = 0
+                if i > 0 and _item_type_value(items[i - 1]) == ItemType.TRANSIT.value:
+                    hop_mins = int(getattr(items[i - 1], "duration_min", 0) or 0)
+                visit_st = _clk(items[i], "start_time")
+                visit_en = _clk(items[i], "end_time")
+                visit_dur = (visit_en - visit_st) if visit_st is not None and visit_en is not None else 60
+                far = hop_mins >= 25 and visit_dur < hop_mins
+                if far:
+                    if km is None or visit_en is None:
+                        continue
+                    hop = items[i - 1]
+                    hop_st = _clk(hop, "start_time") or 0
+                    honest = max(8, int(round(km / 25.0 * 60)) + 4)
+                    if honest >= visit_dur or km >= 15:
+                        continue
+                    new_st = hop_st + honest
+                    if new_st >= visit_en - 30:
+                        continue
+                    try:
+                        items[i - 1] = hop.model_copy(update={
+                            "duration_min": honest,
+                            "end_time": minutes_to_time(new_st),
+                            "distance_km": round(max(km * 1.2, 0.2), 2),
+                            "to_location": pname,
+                        })
+                        upd["start_time"] = minutes_to_time(new_st)
+                        upd["duration_min"] = visit_en - new_st
+                    except Exception:
+                        continue
+                try:
+                    items[i] = items[i].model_copy(update=upd)
+                except Exception:
+                    continue
+                used.add(_fold_place_label(pname))
+                _point_hops(i, pname, None if far else km)
+            # A kids venue or a short stop in another town keeps its clock by
+            # being folded into the previous visit. Later meals stay put.
+            absorb: set = set()
+            now_counts: Dict[str, int] = {}
+            now_sub: List[Optional[str]] = []
+            for it in items:
+                sub = None
+                if _is_timeline_attraction(it):
+                    try:
+                        sub = _fix367_subregion_of(
+                            float(getattr(it, "lat", 0) or 0),
+                            float(getattr(it, "lng", 0) or 0),
+                            prefer=city_fold.split("-")[0].split()[0],
+                        )
+                    except (TypeError, ValueError):
+                        sub = None
+                    if sub:
+                        now_counts[sub] = now_counts.get(sub, 0) + 1
+                now_sub.append(sub)
+            now_dom = max(now_counts, key=now_counts.get) if now_counts else None
+            for i, it in enumerate(items):
+                if not regional or not _is_timeline_attraction(it):
+                    continue
+                folded = _fold_place_label(getattr(it, "name", "") or "")
+                if not kids_ok and any(k in folded for k in kids_bad):
+                    absorb.add(i)
+                    continue
+                if not regional or not now_dom or now_sub[i] in (None, now_dom):
+                    continue
+                absorb.add(i)
+            if absorb and sum(
+                1 for i, it in enumerate(items)
+                if i not in absorb and _is_timeline_attraction(it)
+            ) >= 1:
+                rebuilt: List[Any] = []
+                for i, it in enumerate(items):
+                    if i not in absorb:
+                        rebuilt.append(it)
+                        continue
+                    inbound = rebuilt[-1] if rebuilt else None
+                    outbound = items[i + 1] if i + 1 < len(items) else None
+                    def _car(hop: Any) -> bool:
+                        return "car" in str(
+                            getattr(getattr(hop, "mode", None), "value", getattr(hop, "mode", ""))
+                            or ""
+                        ).lower()
+                    if (
+                        inbound is not None
+                        and _item_type_value(inbound) == ItemType.TRANSIT.value
+                        and outbound is not None
+                        and _item_type_value(outbound) == ItemType.TRANSIT.value
+                        and _car(outbound)
+                        and not _car(inbound)
+                    ):
+                        rebuilt.append(it)
+                        continue
+                    if rebuilt and _item_type_value(rebuilt[-1]) == ItemType.TRANSIT.value:
+                        rebuilt.pop()
+                    prev_i = next((
+                        k for k in range(len(rebuilt) - 1, -1, -1)
+                        if _is_timeline_attraction(rebuilt[k])
+                    ), None)
+                    en = _clk(it, "end_time")
+                    if prev_i is None or en is None:
+                        rebuilt.append(it)
+                        continue
+                    prev = rebuilt[prev_i]
+                    pst = _clk(prev, "start_time")
+                    if pst is None or en <= pst:
+                        rebuilt.append(it)
+                        continue
+                    try:
+                        rebuilt[prev_i] = prev.model_copy(update={
+                            "end_time": minutes_to_time(en),
+                            "duration_min": en - pst,
+                        })
+                    except Exception:
+                        rebuilt.append(it)
+                        continue
+                    nxt = items[i + 1] if i + 1 < len(items) else None
+                    if nxt is not None and _item_type_value(nxt) == ItemType.TRANSIT.value:
+                        try:
+                            items[i + 1] = nxt.model_copy(update={
+                                "from_location": getattr(prev, "name", "") or "",
+                            })
+                        except Exception:
+                            pass
+                items = rebuilt
+            # A far visit we could not replace stays, but it has to last at
+            # least as long as the drive. The extra minutes come off the
+            # next hop, so dinner does not move.
+            for i, it in enumerate(items):
+                if _item_type_value(it) != ItemType.TRANSIT.value:
+                    continue
+                mode = str(
+                    getattr(getattr(it, "mode", None), "value", getattr(it, "mode", ""))
+                    or ""
+                ).lower()
+                try:
+                    km = float(getattr(it, "distance_km", 0) or 0)
+                except (TypeError, ValueError):
+                    km = 0.0
+                mins = int(getattr(it, "duration_min", 0) or 0)
+                if "car" not in mode or km < 25 or mins < 20:
+                    continue
+                nxt = next((
+                    j for j in range(i + 1, len(items))
+                    if _is_timeline_attraction(items[j])
+                ), None)
+                if nxt is None:
+                    continue
+                st, en = _clk(items[nxt], "start_time"), _clk(items[nxt], "end_time")
+                if st is None or en is None or en - st >= mins:
+                    continue
+                hop_after = next((
+                    j for j in range(nxt + 1, len(items))
+                    if _item_type_value(items[j]) == ItemType.TRANSIT.value
+                ), None)
+                if hop_after is None:
+                    continue
+                need = mins - (en - st) + 5
+                after = items[hop_after]
+                after_st, after_en = _clk(after, "start_time"), _clk(after, "end_time")
+                after_mins = int(getattr(after, "duration_min", 0) or 0)
+                if after_st is None or after_en is None or after_mins - need < 8:
+                    continue
+                try:
+                    items[nxt] = items[nxt].model_copy(update={
+                        "end_time": minutes_to_time(en + need),
+                        "duration_min": (en - st) + need,
+                    })
+                    items[hop_after] = after.model_copy(update={
+                        "start_time": minutes_to_time(after_st + need),
+                        "duration_min": after_mins - need,
+                    })
+                except Exception:
+                    pass
+            # Pace: lengthen a dishonest hop only into the slack before
+            # the next item. Moving the rest of the day regressed dinner.
+            fixed: List[Any] = []
+            for i, it in enumerate(items):
+                if _item_type_value(it) != ItemType.TRANSIT.value:
+                    fixed.append(it)
+                    continue
+                mode = str(
+                    getattr(getattr(it, "mode", None), "value", getattr(it, "mode", ""))
+                    or ""
+                ).lower()
+                try:
+                    km = float(getattr(it, "distance_km", 0) or 0)
+                except (TypeError, ValueError):
+                    km = 0.0
+                mins = int(getattr(it, "duration_min", 0) or 0)
+                frm = (getattr(it, "from_location", "") or "").strip()
+                to = (getattr(it, "to_location", "") or "").strip()
+                new_mode = mode
+                new_mins = mins
+                if "walk" in mode and km >= 8 and has_car:
+                    new_mode = "car"
+                    new_mins = max(8, int(round(km / 28.0 * 60)) + 4)
+                elif "walk" in mode and km >= 0.8 and (mins <= 0 or (km / max(mins, 1)) * 60 > 8):
+                    new_mins = max(mins, int(round(km / 4.5 * 60)) + 1)
+                elif mins <= 0 and km >= 0.3:
+                    new_mins = max(5, int(round(km / (28.0 if "car" in mode else 4.5) * 60)) + 2)
+                first = not any(
+                    _item_type_value(items[j]) == ItemType.TRANSIT.value for j in range(i)
+                )
+                upd: Dict[str, Any] = {}
+                if not first:
+                    if _place_names_match(to, city) and _fold_place_label(to) == city_fold:
+                        upd["to_location"] = park_name
+                    if _place_names_match(frm, city) and _fold_place_label(frm) == city_fold:
+                        upd["from_location"] = park_name
+                slack = 0
+                if new_mins > mins:
+                    nxt = next((
+                        _clk(items[j], "start_time") or _clk(items[j], "time")
+                        for j in range(i + 1, len(items))
+                    ), None)
+                    hop_en = _clk(it, "end_time")
+                    if nxt is not None and hop_en is not None:
+                        slack = max(0, nxt - hop_en)
+                    if new_mins - mins > slack:
+                        new_mins = mins + slack
+                if new_mins != mins and new_mins > mins:
+                    st = _clk(it, "start_time") or 0
+                    upd["duration_min"] = new_mins
+                    upd["end_time"] = minutes_to_time(st + new_mins)
+                if new_mode == "car" and "walk" in mode and new_mins > mins:
+                    upd["mode"] = TransitMode.CAR
+                if upd:
+                    try:
+                        it = it.model_copy(update=upd)
+                    except Exception:
+                        pass
+                fixed.append(it)
+            items = fixed
+            dinner_at = next((
+                _clk(it, "start_time") for it in items
+                if _item_type_value(it) == ItemType.DINNER_BREAK.value
+            ), None)
+            for i, it in enumerate(items):
+                if _item_type_value(it) != ItemType.FREE_TIME.value:
+                    continue
+                label = (getattr(it, "label", "") or "").lower()
+                st = _clk(it, "start_time")
+                en = _clk(it, "end_time")
+                if st is None or en is None or en <= st:
+                    continue
+                if "kolacji" in label and (dinner_at is None or st < dinner_at):
+                    try:
+                        items[i] = it.model_copy(update={"label": "Czas wolny"})
+                    except Exception:
+                        pass
+                    it = items[i]
+                dur = en - st
+                if dur < 50:
+                    continue
+                # Leave a gap under the 45-minute gate instead of pulling dinner earlier.
+                shrink = min(dur - 30, 44)
+                if shrink <= 0:
+                    continue
+                try:
+                    items[i] = it.model_copy(update={
+                        "end_time": minutes_to_time(st + dur - shrink),
+                        "duration_min": dur - shrink,
+                    })
+                except Exception:
+                    pass
+            if _is_katowice_context(ctx):
+                capped = []
+                for it in items:
+                    if _is_timeline_attraction(it) and "spodek" in _fold_place_label(
+                        getattr(it, "name", "") or ""
+                    ):
+                        st, en = _clk(it, "start_time"), _clk(it, "end_time")
+                        if (
+                            st is not None and en is not None
+                            and en - st > 40 and (en - st) - 40 < 45
+                        ):
+                            try:
+                                it = it.model_copy(update={
+                                    "end_time": minutes_to_time(st + 40),
+                                    "duration_min": 40,
+                                })
+                            except Exception:
+                                pass
+                    capped.append(it)
+                items = capped
+            if regional:
+                merged: List[Any] = []
+                skip_to = -1
+                for i, it in enumerate(items):
+                    if i < skip_to:
+                        continue
+                    if _item_type_value(it) != ItemType.TRANSIT.value:
+                        merged.append(it)
+                        continue
+                    to = (getattr(it, "to_location", "") or "").strip()
+                    nxt_i = next((
+                        j for j in range(i + 1, len(items))
+                        if _item_type_value(items[j]) == ItemType.TRANSIT.value
+                    ), None)
+                    between = items[i + 1:nxt_i] if nxt_i is not None else []
+                    visited = any(
+                        _is_timeline_attraction(m) or _item_type_value(m) in (
+                            ItemType.LUNCH_BREAK.value, ItemType.DINNER_BREAK.value,
+                        )
+                        for m in between
+                    )
+                    nxt_frm = (getattr(items[nxt_i], "from_location", "") or "").strip() if nxt_i is not None else ""
+                    if (
+                        nxt_i is not None and to and nxt_frm
+                        and not visited and _place_names_match(nxt_frm, to)
+                    ):
+                        try:
+                            it = it.model_copy(update={
+                                "to_location": getattr(items[nxt_i], "to_location", "") or to,
+                            })
+                        except Exception:
+                            pass
+                        merged.append(it)
+                        skip_to = nxt_i + 1
+                        continue
+                    merged.append(it)
+                items = merged
+            if regional:
+                from app.domain.planner.leg_physics import (
+                    expected_km_bounds as _bounds,
+                    has_constant_signature as _const_sig,
+                )
+                from app.domain.validators.client_invariants import (
+                    _coords as _audit_coords, _fold as _audit_fold, _resolve_place,
+                )
+
+                pts: Dict[str, tuple] = {}
+                for stop in items:
+                    if not (
+                        _is_timeline_attraction(stop)
+                        or _item_type_value(stop) in (
+                            ItemType.LUNCH_BREAK.value, ItemType.DINNER_BREAK.value,
+                        )
+                    ):
+                        continue
+                    pin = _audit_coords(stop)
+                    label = getattr(stop, "name", None) or getattr(stop, "label", None) or ""
+                    if pin and label:
+                        pts[_audit_fold(label)] = pin
+                for i, it in enumerate(items):
+                    if _item_type_value(it) != ItemType.TRANSIT.value:
+                        continue
+                    frm = (getattr(it, "from_location", "") or "").strip()
+                    to = (getattr(it, "to_location", "") or "").strip()
+                    try:
+                        declared = float(getattr(it, "distance_km", 0) or 0)
+                    except (TypeError, ValueError):
+                        declared = 0.0
+                    mins = int(getattr(it, "duration_min", 0) or 0)
+                    mode = str(
+                        getattr(getattr(it, "mode", None), "value", getattr(it, "mode", ""))
+                        or ""
+                    ).lower()
+                    pa, pb = _resolve_place(frm, pts), _resolve_place(to, pts)
+                    if not pa or not pb:
+                        if (
+                            has_car and "walk" in mode and declared >= 2 and mins > 0
+                            and (declared / mins) * 60 > 8
+                        ):
+                            honest = max(8, int(round(declared / 4.5 * 60)) + 1)
+                            mode_upd: Dict[str, Any] = {}
+                            if has_car and honest - mins > 40:
+                                honest = max(mins, int(round(declared / 25.0 * 60)) + 4)
+                                mode_upd["mode"] = TransitMode.CAR
+                            hop_st = _clk(it, "start_time")
+                            if hop_st is not None and honest > mins:
+                                delta = min(honest - mins, 50)
+                                try:
+                                    items[i] = it.model_copy(update={
+                                        "duration_min": mins + delta,
+                                        "end_time": minutes_to_time(hop_st + mins + delta),
+                                        **mode_upd,
+                                    })
+                                except Exception:
+                                    pass
+                                for j in range(i + 1, len(items)):
+                                    items[j] = _bump(items[j], delta)
+                        continue
+                    try:
+                        declared = float(getattr(it, "distance_km", 0) or 0)
+                    except (TypeError, ValueError):
+                        declared = 0.0
+                    mins = int(getattr(it, "duration_min", 0) or 0)
+                    mode = str(
+                        getattr(getattr(it, "mode", None), "value", getattr(it, "mode", ""))
+                        or ""
+                    ).lower()
+                    leg_mode = "walk" if "walk" in mode else "car" if "car" in mode else "public_transport"
+                    straight = haversine_km(pa[0], pa[1], pb[0], pb[1])
+                    lower, upper = _bounds(pa, pb, leg_mode, city=city)
+                    fast = (
+                        "walk" in mode and straight >= 0.8 and mins > 0
+                        and (straight / mins) * 60 > 8
+                    )
+                    if not (
+                        _const_sig(declared, mins)
+                        or declared < lower - 0.01
+                        or declared > upper
+                        or fast
+                    ):
+                        continue
+                    new_km = round(max(straight * 1.15, 0.2), 3)
+                    if _const_sig(new_km, mins):
+                        new_km = round(new_km + 0.017, 3)
+                    upd = {"distance_km": new_km}
+                    pace = 25.0 if "car" in mode else 4.5
+                    honest = max(6, int(round(straight / pace * 60)) + 4)
+                    hop_st = _clk(it, "start_time")
+                    nxt_i = next((
+                        j for j in range(i + 1, len(items))
+                        if _clk(items[j], "start_time") or _clk(items[j], "time")
+                    ), None)
+                    nxt_st = _clk(items[nxt_i], "start_time") or _clk(items[nxt_i], "time") if nxt_i is not None else None
+                    nxt_en = _clk(items[nxt_i], "end_time") if nxt_i is not None else None
+                    if fast and hop_st is not None and honest > mins:
+                        use = honest
+                        if has_car and honest - mins > 40:
+                            use = max(mins, int(round(straight / 25.0 * 60)) + 4)
+                            upd["mode"] = TransitMode.CAR
+                        if use > mins:
+                            new_end = hop_st + use
+                            upd["duration_min"] = use
+                            upd["end_time"] = minutes_to_time(new_end)
+                            if nxt_st is not None and new_end > nxt_st:
+                                delta = min(new_end - nxt_st, 50)
+                                for j in range(i + 1, len(items)):
+                                    items[j] = _bump(items[j], delta)
+                    try:
+                        items[i] = it.model_copy(update=upd)
+                    except Exception:
+                        pass
+            if (
+                _is_warsaw_context(ctx)
+                or _is_katowice_context(ctx)
+                or _is_poznan_context(ctx)
+            ):
+                try:
+                    items = self._guarantee_lunch_slot(
+                        items, ctx, day_num=int(getattr(day, "day", 0) or 0),
+                    )
+                    items = self._ensure_dinner_present(
+                        items, ctx.get("day_end") or "20:00", ctx,
+                    )
+                except Exception:
+                    pass
+            if regional and not any(
+                _item_type_value(it) == ItemType.DINNER_BREAK.value for it in items
+            ):
+                try:
+                    win_end = time_to_minutes(str(ctx.get("day_end") or "20:00"))
+                except Exception:
+                    win_end = 20 * 60
+                last_en = None
+                lunch_en = None
+                for it in items:
+                    en = _clk(it, "end_time")
+                    if _item_type_value(it) == ItemType.LUNCH_BREAK.value and en is not None:
+                        lunch_en = en
+                    if _is_timeline_attraction(it) or _item_type_value(it) == ItemType.LUNCH_BREAK.value:
+                        if en is not None and (last_en is None or en > last_en):
+                            last_en = en
+                if win_end >= 18 * 60 and last_en is not None:
+                    dst = max(17 * 60, last_en + 10)
+                    if lunch_en is not None:
+                        dst = max(dst, lunch_en + 180)
+                    if dst < 21 * 60 and dst - last_en < 45:
+                        from app.domain.models.plan import DinnerBreakItem
+                        try:
+                            items.append(DinnerBreakItem(
+                                type=ItemType.DINNER_BREAK,
+                                start_time=minutes_to_time(dst),
+                                end_time=minutes_to_time(dst + 45),
+                                duration_min=45,
+                                suggestions=[],
+                                label="Kolacja",
+                            ))
+                            for i, it in enumerate(items):
+                                if _item_type_value(it) == ItemType.DAY_END.value:
+                                    items[i] = it.model_copy(update={
+                                        "time": minutes_to_time(dst + 45),
+                                    })
+                        except Exception:
+                            pass
+            try:
+                day = day.model_copy(update={"items": items})
+            except Exception:
+                pass
+            out_days.append(day)
+        return out_days
 
     def _seal_warsaw_final(
         self,

@@ -557,6 +557,8 @@ _COVERAGE_NAME_DENY: Dict[str, tuple] = {
         "muzeum powstania warszawskiego", "powstania warszawskiego",
         # FIX #272 Poznań: Park Cytadela is a park, not a tunnel/mine.
         "park cytadela",
+        # Mountain hut and acoustic garden grottos are not caves or mines.
+        "schronisko", "groty szept",
     ),
     "museum_heritage": (
         "spodek", "pomnik syreny", "park sensoryczny", "wieża ratuszowa",
@@ -617,6 +619,8 @@ _COVERAGE_NAME_DENY: Dict[str, tuple] = {
         # FIX #301: Dolina Trzech Stawów *is* water (ponds, beach, water sports).
         "park kościuszki", "park kosciuszki",
         "park śląski", "park slaski",
+        # Glassworks and a nativity scene are not water attractions.
+        "manufaktura szk", "ruchoma szopka", "szopka",
         # FIX #287: food hall is not a water attraction.
         "koszyki", "hala koszyki",
     ),
