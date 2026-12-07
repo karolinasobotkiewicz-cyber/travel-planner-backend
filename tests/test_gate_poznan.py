@@ -15,29 +15,14 @@ from app.domain.models.plan import ItemType
 from app.domain.validators.client_invariants import audit_plan, _tv
 from app.infrastructure.repositories.poi_repository import POIRepository
 from app.domain.planner.time_utils import time_to_minutes
-from tests.mail_gate_checks import WATCH, GAP_MIN, collect_day_mail_hits
+from tests.mail_gate_checks import OPEN_MAIL_WATCH as WATCH, GAP_MIN, collect_day_mail_hits
+from tests.mail_route_checks import (
+    collect_route_defects, collect_shape_defects, collect_trip_defects,
+)
 
 _HERE = Path(__file__).resolve().parent
 _JSON_DIR = _HERE.parents[1] / "json_miasta" / "Poznań"
 _EXCEL = _HERE.parents[0] / "data" / "zakopane.xlsx"
-
-WATCH = (
-    "car_teleport",
-    "phantom_lead",
-    "self_hop",
-    "missing_hop",
-    "idle_start",
-    "late_start",
-    "after_dark_outdoor",
-    "park_stack",
-    "long_free_time",
-    "after_day_end",
-    "from_mismatch",
-    "dishonest_leg",
-    "overlap",
-    "dangling_hop",
-)
-GAP_MIN = 45
 
 
 @pytest.mark.slow
@@ -68,6 +53,8 @@ def test_poznan_client_mail_defects_are_gone():
             "children_age": group.get("children_age"),
             "preferences": payload.get("preferences") or [],
             "date": (payload.get("trip_length") or {}).get("start_date"),
+            "audit_car_model": True,
+            "audit_leg_distances": True,
         }
         kids = "kids" in str(group.get("type") or "").lower() or bool(
             group.get("children_age")
@@ -218,6 +205,13 @@ def test_poznan_client_mail_defects_are_gone():
             hits.extend(collect_day_mail_hits(
                 num=num, day=day, payload=payload, city="Poznań",
             ))
+            hits.extend(collect_route_defects(
+                num=num, day=day, payload=payload, city="Poznań",
+            ))
+            hits.extend(collect_shape_defects(
+                num=num, day=day, payload=payload, city="Poznań",
+            ))
+        hits.extend(collect_trip_defects(num=num, plan=plan, payload=payload))
 
     assert not hits, (
         "Poznań client-mail defects still in the JSON fixtures:\n"

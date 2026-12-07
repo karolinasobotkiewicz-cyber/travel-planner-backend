@@ -26,6 +26,15 @@ WATCH = (
     "overlap",
     "dangling_hop",
 )
+# Codes the open-mail cities watch. Kraków keeps WATCH so its baseline stays put.
+OPEN_MAIL_WATCH = WATCH + (
+    "short_day",
+    "overlong_stop",
+    "distance_vs_coords_mismatch",
+    "generic_car_return",
+    "car_position_mismatch",
+    "hop_vs_coords",
+)
 GAP_MIN = 45
 
 
